@@ -14,6 +14,26 @@
 import { validateBridgeTarget } from './security-bridge';
 import { restoreTargetCookies } from './handler';
 
+/** 剥掉 query 串里的 cfp 用量闸凭证(key/__proxy_key),其余参数原样保留。
+ *  口径与 HTTP 代理一致(handler 的 merged.delete('key') / dropKeyFromQuery):
+ *  参数名先 decodeURIComponent 再小写比较,解码失败退回原始名 —
+ *  %6bey 之类的编码名与畸形 % 序列都绕不过剥离。 */
+function stripProxyKey(search: string): string {
+  if (!search) return '';
+  const kept = search
+    .replace(/^\?/, '')
+    .split('&')
+    .filter(Boolean)
+    .filter((kv) => {
+      const rawName = kv.split('=')[0] ?? '';
+      let name: string;
+      try { name = decodeURIComponent(rawName); } catch { name = rawName; }
+      name = name.toLowerCase();
+      return name !== 'key' && name !== '__proxy_key';
+    });
+  return kept.length ? `?${kept.join('&')}` : '';
+}
+
 export async function handleWsBridge(request: Request): Promise<Response> {
   const upgrade = request.headers.get('Upgrade');
   if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
@@ -29,8 +49,10 @@ export async function handleWsBridge(request: Request): Promise<Response> {
   const scheme = m[1]!.toLowerCase();
   const host = m[2]!;
   // query 挂在 URL 上(shim 改写 ws://host/path?token=x → /proxy-ws/…/path?token=x),
-  // pathname 不含 query — 握手 GET 行必须补回,否则带 query 鉴权的 WS 端点全断
-  const path = (m[3] || '/') + url.search;
+  // pathname 不含 query — 握手 GET 行必须补回,否则带 query 鉴权的 WS 端点全断。
+  // 但 cfp 用量闸凭证(?key=/__proxy_key=)也挂在 cfp 请求 query 上,与 HTTP
+  // 代理同口径绝不转发给源站(否则 PROXY_KEY 进目标站 access log)
+  const path = (m[3] || '/') + stripProxyKey(url.search);
 
   try {
     validateBridgeTarget(host);
