@@ -12,6 +12,7 @@
 // 也合法 — 每连接维护跨 chunk 缓冲状态机,FIN=1 才派发(fail-loud 只留给协议违规)。
 
 import { validateBridgeTarget } from './security-bridge';
+import { restoreTargetCookies } from './handler';
 
 export async function handleWsBridge(request: Request): Promise<Response> {
   const upgrade = request.headers.get('Upgrade');
@@ -60,6 +61,13 @@ export async function handleWsBridge(request: Request): Promise<Response> {
       btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))),
   );
   const proto = request.headers.get('Sec-WebSocket-Protocol');
+  // cookie 鉴权的 WS 端点:HTTP 代理把目标站 cookie 存成 __pw<tag>_ 前缀,
+  // WS 握手若一个 Cookie 都不带,登录后建的 WS 全被源站拒。按 HTTP 代理
+  // 同口径还原当前目标站 cookie(其他站的丢弃,防跨站携带);值经 clean
+  // 防 CRLF 注入伪握手头
+  const cookieHeader = restoreTargetCookies(request.headers.get('Cookie') ?? '', host);
+  // UA 同理:裸握手(无 UA)是目标站 WAF 的自动化工具指纹,浏览器 UA 原样透传
+  const ua = clean(request.headers.get('User-Agent') ?? '');
   const handshake =
     `GET ${path} HTTP/1.1\r\n` +
     `Host: ${host}\r\n` +
@@ -69,6 +77,8 @@ export async function handleWsBridge(request: Request): Promise<Response> {
     `Sec-WebSocket-Version: 13\r\n` +
     (proto ? `Sec-WebSocket-Protocol: ${clean(proto)}\r\n` : '') +
     `Origin: ${scheme === 'wss' ? 'https' : 'http'}://${host}\r\n` +
+    (cookieHeader ? `Cookie: ${clean(cookieHeader)}\r\n` : '') +
+    (ua ? `User-Agent: ${ua}\r\n` : '') +
     `\r\n`;
 
   // 握手失败(目标拒连/DNS 失败/TLS 错误)不得抛成全局 500:

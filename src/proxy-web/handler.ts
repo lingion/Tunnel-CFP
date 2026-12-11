@@ -391,13 +391,37 @@ function cleanResponseHeaders(targetRes: Response, targetHost: string, stripEnco
 const COOKIE_PREFIX = '__pw';
 const COOKIE_HOSTLEN = 8;
 
-function hostTag(host: string): string {
+/** 目标 host 的 cookie 命名空间 tag(WS 桥还原同源 cookie 复用此口径) */
+export function hostTag(host: string): string {
   // 非加密哈希即可(只用于命名空间区分,不是安全边界)
   let h = 0;
   for (let i = 0; i < host.length; i++) {
     h = (h * 31 + host.charCodeAt(i)) | 0;
   }
   return (h >>> 0).toString(36).padStart(COOKIE_HOSTLEN, '0').slice(0, COOKIE_HOSTLEN);
+}
+
+/** 从代理域 Cookie 头还原当前目标站的 cookie(还原口径与 HTTP 代理一致:
+ *  __Host- 前缀先判,其他站的 cookie 丢弃防跨站携带)。无匹配返回空串。 */
+export function restoreTargetCookies(cookieHeader: string, targetHost: string): string {
+  const tag = hostTag(targetHost);
+  const wantPrefix = `${COOKIE_PREFIX}${tag}_`;
+  const wantHostPrefix = `${COOKIE_PREFIX}h${tag}_`;
+  const parts = cookieHeader.split(/;\s*/).filter(Boolean);
+  const restored = parts
+    .map((p) => {
+      const eq = p.indexOf('=');
+      const name = eq > 0 ? p.slice(0, eq).trim() : p;
+      if (name.startsWith(wantHostPrefix)) {
+        return `__Host-${name.slice(wantHostPrefix.length)}${p.slice(eq)}`;
+      }
+      if (name.startsWith(wantPrefix)) {
+        return `${name.slice(wantPrefix.length)}${p.slice(eq)}`;
+      }
+      return null;
+    })
+    .filter((x): x is string => x !== null);
+  return restored.join('; ');
 }
 
 function isolateCookies(headers: Headers, targetHost: string): void {
