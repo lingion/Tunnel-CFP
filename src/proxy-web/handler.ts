@@ -97,19 +97,20 @@ export async function handleWebProxy(request: Request, waitUntil?: (p: Promise<a
   // JS → 字符串字面量内的绝对 URL 重写(有界缓冲,防 128MB isolate 爆;
   // 无 Content-Length 时 chunked 常态,必须靠读流计数,不能信 !len 放行)
   if (isJsContentType(contentType)) {
-    const body = await readBounded(targetRes, MAX_REWRITE_BYTES);
-    if (body === null) {
-      // 超限:重写不可行,透传剩余流(不缓冲)
-      return passThroughWithRest(targetRes, finalUrl, body);
+    const { body, over } = await readBounded(targetRes, MAX_REWRITE_BYTES);
+    if (over) {
+      // 超限:重写不可行(流已 cancel,剩余字节不可达)。已读前缀原样透传,
+      // 不丢弃成 502 — 大 bundle 整站脚本全废比截断更糟
+      return truncatedPassThrough(targetRes, finalUrl, body);
     }
     return transformJsBody(targetRes, finalUrl, body, cache, cacheable ? request : null, defer);
   }
 
   // CSS → 重写 body 内的 url()/@import(同 JS:有界缓冲)
   if (contentType.includes('text/css')) {
-    const body = await readBounded(targetRes, MAX_REWRITE_BYTES);
-    if (body === null) {
-      return passThroughWithRest(targetRes, finalUrl, body);
+    const { body, over } = await readBounded(targetRes, MAX_REWRITE_BYTES);
+    if (over) {
+      return truncatedPassThrough(targetRes, finalUrl, body);
     }
     const rewritten = rewriteCssUrls(body, cssCtx(finalUrl));
     const headers = cleanResponseHeaders(targetRes, new URL(finalUrl).host);
@@ -132,41 +133,44 @@ export async function handleWebProxy(request: Request, waitUntil?: (p: Promise<a
 const MAX_REWRITE_BYTES = 5_000_000;
 
 /**
- * 有界读 body:按字节计数,超过 cap 返回 null(流未被消费完)。
+ * 有界读 body:按字节计数,超过 cap 返回 over=true 并附已读前缀(流已 cancel)。
  * Content-Length 可缺失/可伪造 — 计数是唯一可信口径。
  */
-async function readBounded(res: Response, cap: number): Promise<string | null> {
+async function readBounded(res: Response, cap: number): Promise<{ body: string; over: boolean }> {
   const reader = res.body?.getReader();
-  if (!reader) return '';
+  if (!reader) return { body: '', over: false };
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let over = false;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     if (!value) continue;
     total += value.byteLength;
     if (total > cap) {
+      over = true;
       try { await reader.cancel(); } catch { /* already closed */ }
-      return null;
+      break;
     }
     chunks.push(value);
   }
-  const all = new Uint8Array(total);
+  const kept = chunks.reduce((n, c) => n + c.byteLength, 0);
+  const buf = new Uint8Array(kept);
   let off = 0;
-  for (const c of chunks) { all.set(c, off); off += c.byteLength; }
-  return new TextDecoder().decode(all);
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+  // stream:true 容忍末块在多字节字符中间截断(降级前缀场景)
+  return { body: new TextDecoder().decode(buf, { stream: over }), over };
 }
 
 /**
- * 超限降级:上游 body 已被 readBounded 取消,剩余内容拿不到 —
- * 按错误页处理(透传已不可能,流已断)。502 带 size 提示。
+ * 超限降级:上游流已 cancel,剩余字节不可达 — 已读前缀原样透传(不重写)。
+ * 剥 Content-Length(长度已变),截断由连接关闭语义自然表达;
+ * 比把 5MB 前缀丢成 502 文本可用得多(大 JS bundle 常见 >5MB)。
  */
-function passThroughWithRest(_res: Response, finalUrl: string, _body: null): Response {
-  void _res; void _body;
-  return new Response(
-    `Resource too large for proxy rewriting (>${MAX_REWRITE_BYTES} bytes): ${finalUrl}`,
-    { status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
-  );
+function truncatedPassThrough(targetRes: Response, finalUrl: string, prefix: string): Response {
+  const headers = cleanResponseHeaders(targetRes, new URL(finalUrl).host);
+  headers.set('X-Proxy-Truncated', `1; cap=${MAX_REWRITE_BYTES}`);
+  return new Response(prefix, { status: targetRes.status, headers });
 }
 
 function cssCtx(finalUrl: string): WebProxyContext {
