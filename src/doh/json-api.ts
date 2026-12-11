@@ -54,8 +54,11 @@ export async function handleJsonApi(request: Request): Promise<Response> {
 
 // dns-packet 的 decode 输出（rcode/answers/type:"A"）映射为 Cloudflare/Google JSON
 // 事实标准字段：Status(数值RCODE)/Answer(大写A,数值type)/TTL/name 尾点
-// type 数值表（RFC 1035/3596/2782）：A=1 CNAME=5 NS=2 TXT=16 MX=15 AAAA=28 SRV=33
-const RR_TYPE_NUM: Record<string, number> = { A: 1, NS: 2, CNAME: 5, TXT: 16, MX: 15, AAAA: 28, SRV: 33 };
+// type 数值表（RFC 1035/3596/2782/6844/9460）
+const RR_TYPE_NUM: Record<string, number> = {
+  A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, TXT: 16, MX: 15, AAAA: 28, SRV: 33,
+  SVCB: 64, HTTPS: 65, CAA: 257,
+};
 const RCODE_NUM: Record<string, number> = {
   NOERROR: 0, FORMERR: 1, SERVFAIL: 2, NXDOMAIN: 3, NOTIMP: 4, REFUSED: 5,
 };
@@ -79,17 +82,51 @@ function toGoogleContract(decoded: any): Record<string, unknown> {
     name: dotName(a.name),
     type: RR_TYPE_NUM[a.type] ?? a.type,
     TTL: a.ttl ?? 0,
-    data: String(a.data),
+    data: rdataToText(a.type, a.data),
   }));
   if (answer.length) out.Answer = answer;
   const authority = (decoded.authorities || []).map((a: any) => ({
     name: dotName(a.name),
     type: RR_TYPE_NUM[a.type] ?? a.type,
     TTL: a.ttl ?? 0,
-    data: typeof a.data === 'object' ? JSON.stringify(a.data) : String(a.data ?? ''),
+    data: rdataToText(a.type, a.data),
   }));
   if (authority.length) out.Authority = authority;
   return out;
+}
+
+// rdata → Google/Cloudflare presentation 文本。dns-packet decode 对
+// MX/SRV/SOA 给对象、TXT 给 Buffer[] —— 旧实现 String()/JSON.stringify()
+// 输出 "[object Object]"/裸串/JSON blob,消费方按事实标准解析全部判废。
+function rdataToText(type: string, data: any): string {
+  if (data == null) return '';
+  switch (type) {
+    case 'MX':
+      return `${data.preference} ${dotName(String(data.exchange))}`;
+    case 'SRV':
+      return `${data.priority} ${data.weight} ${data.port} ${dotName(String(data.target))}`;
+    case 'SOA':
+      return `${dotName(String(data.mname))} ${dotName(String(data.rname))} ${data.serial} ${data.refresh} ${data.retry} ${data.expire} ${data.minimum}`;
+    case 'TXT': {
+      const parts: any[] = Array.isArray(data) ? data : [data];
+      return parts.map((p) => `"${bufToStr(p).replace(/(["\\])/g, '\\$1')}"`).join(' ');
+    }
+    case 'CNAME':
+    case 'NS':
+    case 'PTR':
+      return dotName(String(data));
+    case 'CAA':
+      return `${data.flags ?? 0} ${data.tag ?? ''} "${data.value ?? ''}"`;
+    default:
+      // A/AAAA 等已是字符串;未知对象型兜底 JSON(至少可诊断,不输出 [object Object])
+      return typeof data === 'object' ? JSON.stringify(data) : String(data);
+  }
+}
+
+function bufToStr(p: any): string {
+  if (typeof p === 'string') return p;
+  if (p instanceof Uint8Array) return new TextDecoder().decode(p);
+  return String(p ?? '');
 }
 
 function dotName(name: string): string {
