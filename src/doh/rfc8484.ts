@@ -52,9 +52,22 @@ export async function handleRfc8484(request: Request, ctx: ExecutionContext): Pr
     return new Response('Payload Too Large', { status: 413 });
   }
 
+  // RFC 8484 §4.1: ID SHOULD be 0(HTTP 关联请求,ID 无意义)。客户端
+  // 随机 ID 若进缓存键,同一问题永远 miss——归一 ID=0 做键与上游转发,
+  // 响应回显本次请求 ID(客户端按 ID 匹配响应)
+  const clientId = wireQuery.length >= 2 ? ((wireQuery[0]! << 8) | wireQuery[1]!) : 0;
+  const normQuery = new Uint8Array(wireQuery);
+  if (normQuery.length >= 2) { normQuery[0] = 0; normQuery[1] = 0; }
+
   // Check cache
-  const cached = await getCachedResponse(wireQuery);
-  if (cached) return cached;
+  const cached = await getCachedResponse(normQuery);
+  if (cached) {
+    const bytes = new Uint8Array(await cached.arrayBuffer());
+    return new Response(withClientId(bytes, clientId), {
+      status: cached.status,
+      headers: cached.headers,
+    });
+  }
 
   // Forward to upstream。10s 罩上游生命周期:无 signal 时上游挂死
   // handler 悬到平台强制超时,客户端只见连接断;超时/网络失败按
@@ -64,7 +77,7 @@ export async function handleRfc8484(request: Request, ctx: ExecutionContext): Pr
     upstream = await fetch(UPSTREAM_DOH_URL, {
       method: 'POST',
       headers: { 'Content-Type': DOH_CONTENT_TYPE, Accept: DOH_CONTENT_TYPE },
-      body: wireQuery,
+      body: normQuery,
       signal: AbortSignal.timeout(10_000),
     });
   } catch (e) {
@@ -87,13 +100,23 @@ export async function handleRfc8484(request: Request, ctx: ExecutionContext): Pr
   }
 
   const responseBytes = new Uint8Array(await upstream.arrayBuffer());
-  // Return as-is (wire format is binary)
+  // 缓存存 ID=0 规范形态(与 normQuery 键对齐);回给客户端时回显其 ID
+  const normResponse = withClientId(responseBytes, 0);
 
   // Cache result（真实 ctx —— {} 冒充会在 cache.put 的 waitUntil 上炸 1101）
-  await putCachedResponse(ctx, wireQuery, responseBytes);
+  await putCachedResponse(ctx, normQuery, normResponse);
 
-  return new Response(responseBytes, {
+  return new Response(withClientId(responseBytes, clientId), {
     status: upstream.status,
     headers: { 'Content-Type': DOH_CONTENT_TYPE },
   });
+}
+
+/** 复制 wire 并写入指定 message ID(前 2 字节);短包原样返回 */
+function withClientId(bytes: Uint8Array, id: number): Uint8Array {
+  if (bytes.length < 2) return bytes;
+  const out = new Uint8Array(bytes);
+  out[0] = (id >> 8) & 0xff;
+  out[1] = id & 0xff;
+  return out;
 }
