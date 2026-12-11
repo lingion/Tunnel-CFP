@@ -27,7 +27,9 @@ export async function handleWsBridge(request: Request): Promise<Response> {
   }
   const scheme = m[1]!.toLowerCase();
   const host = m[2]!;
-  const path = m[3] || '/';
+  // query 挂在 URL 上(shim 改写 ws://host/path?token=x → /proxy-ws/…/path?token=x),
+  // pathname 不含 query — 握手 GET 行必须补回,否则带 query 鉴权的 WS 端点全断
+  const path = (m[3] || '/') + url.search;
 
   try {
     validateBridgeTarget(host);
@@ -69,9 +71,16 @@ export async function handleWsBridge(request: Request): Promise<Response> {
     `Origin: ${scheme === 'wss' ? 'https' : 'http'}://${host}\r\n` +
     `\r\n`;
 
-  const writer = socket.writable.getWriter();
-  await writer.write(new TextEncoder().encode(handshake));
-  writer.releaseLock();
+  // 握手失败(目标拒连/DNS 失败/TLS 错误)不得抛成全局 500:
+  // 浏览器已按 WS 语义等待,回 502 让 fetch 侧可见失败原因
+  try {
+    const writer = socket.writable.getWriter();
+    await writer.write(new TextEncoder().encode(handshake));
+    writer.releaseLock();
+  } catch (e) {
+    try { socket.close(); } catch { /* already closed */ }
+    return new Response(`Bridge origin unreachable: ${(e as Error).message}`.slice(0, 200), { status: 502 });
+  }
 
   // RFC 6455: accept = base64(sha1(key + 258EAFA5-E914-47DA-95CA-C5AB0DC85B11))
   const magic = key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
