@@ -46,8 +46,11 @@ export async function handleWebProxy(request: Request, waitUntil?: (p: Promise<a
   // caches 仅存在于 workers runtime;nodejs 测试环境降级为不缓存
   const hasCache = typeof caches !== 'undefined';
   const cache = hasCache ? caches.default : null;
-  // 条件缓存:带 Cookie 的请求按会话个性化,一律 miss(防跨用户串号,审计口径)
-  const cacheable = hasCache && request.method === 'GET' && !request.headers.get('Cookie') && isCacheableAsset(target);
+  // 条件缓存:带 Cookie/Authorization 的请求按会话/身份个性化,一律 miss
+  // (防跨用户串号 — Bearer 鉴权的 .js/.png 响应进共享 Cache 会把 A 的内容发给 B)
+  const cacheable = hasCache && request.method === 'GET'
+    && !request.headers.get('Cookie') && !request.headers.get('Authorization')
+    && isCacheableAsset(target);
   // cachePut 阻塞响应 = 缓存类资源(图片/字体/视频)TTFB = 全量下载(审计 Critical);
   // 改 waitUntil 后台写,响应立即回流。nodejs 测试无 ctx 时退同步(测试断言依赖)
   const defer = waitUntil ?? ((p: Promise<any>) => { void p; });
@@ -595,7 +598,13 @@ function dropKeyFromQuery(s: string): string {
     .slice(qi + 1)
     .split('&')
     .filter((kv) => {
-      const name = decodeURIComponent((kv.split('=')[0] ?? '')).toLowerCase();
+      // 畸形 % 序列(%zz)会让 decodeURIComponent 抛 URIError,外层 catch
+      // "保原值" 就把含 ?key= 凭证的 cfp Referer 原样发给目标站(泄漏)。
+      // 解码失败退回原始参数名小写比较,凭证剥离不可被畸形输入绕过。
+      const rawName = kv.split('=')[0] ?? '';
+      let name: string;
+      try { name = decodeURIComponent(rawName); } catch { name = rawName; }
+      name = name.toLowerCase();
       return name !== 'key' && name !== '__proxy_key';
     });
   return kept.length ? `${head}?${kept.join('&')}` : head;
