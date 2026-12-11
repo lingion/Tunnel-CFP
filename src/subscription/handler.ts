@@ -130,7 +130,9 @@ export function stripFakeCountryNodes(yamlText: string): string {
 
 // 治理后的 Clash YAML → base64 vless 列表（/sub/edgetunnel 形态，V2RayNG 订阅直接吃）
 // 只导出 vless 节点（cfp 协议族仅 vless）
-function clashToVlessLinks(yamlText: string): string {
+// security/network 按节点真实语义还原:明文 ws 节点(tls 非 true)不得硬编码
+// security=tls,否则客户端对明文端口发起 TLS 握手必失败(vendor 明文优选节点全废)
+export function clashToVlessLinks(yamlText: string): string {
   const parsed = (yaml.load(yamlText) as { proxies?: ProxyDef[] } | null) || {};
   const links: string[] = [];
   for (const p of parsed.proxies ?? []) {
@@ -142,22 +144,36 @@ function clashToVlessLinks(yamlText: string): string {
     const wsOpts = (p['ws-opts'] && typeof p['ws-opts'] === 'object' ? p['ws-opts'] : {}) as {
       path?: unknown; headers?: { Host?: unknown };
     };
+    const realityOpts = (p['reality-opts'] && typeof p['reality-opts'] === 'object' ? p['reality-opts'] : null) as
+      { 'public-key'?: unknown; 'short-id'?: unknown } | null;
+    const isReality = !!realityOpts && typeof realityOpts['public-key'] === 'string' && !!realityOpts['public-key'];
+    const isTls = p.tls === true || isReality;
     const host: string = (typeof p.sni === 'string' && p.sni) ||
       (typeof p['server-name'] === 'string' && p['server-name']) ||
       (typeof wsOpts.headers?.Host === 'string' && wsOpts.headers.Host) || server;
-    const wsPath = typeof wsOpts.path === 'string' && wsOpts.path ? wsOpts.path : '/';
+    const network = typeof p.network === 'string' && p.network ? p.network : 'ws';
     const fp = typeof p['client-fingerprint'] === 'string' && p['client-fingerprint']
       ? p['client-fingerprint'] : 'chrome';
     const params = new URLSearchParams({
-      security: 'tls',
-      type: 'ws',
+      security: isReality ? 'reality' : isTls ? 'tls' : 'none',
+      type: network,
       host,
-      sni: host,
-      path: wsPath,
       encryption: 'none',
-      fp,
     });
-    links.push(`vless://${uuid}@${server}:${port}?${params.toString()}#${encodeURIComponent(p.name)}`);
+    if (isTls) {
+      params.set('sni', host);
+      params.set('fp', fp);
+    }
+    if (isReality) {
+      params.set('pbk', String(realityOpts!['public-key']));
+      params.set('sid', typeof realityOpts!['short-id'] === 'string' ? realityOpts!['short-id'] : '');
+    }
+    if (network === 'ws') {
+      const wsPath = typeof wsOpts.path === 'string' && wsOpts.path ? wsOpts.path : '/';
+      params.set('path', wsPath);
+    }
+    const serverPart = server.includes(':') ? `[${server}]` : server; // IPv6 字面量
+    links.push(`vless://${uuid}@${serverPart}:${port}?${params.toString()}#${encodeURIComponent(p.name)}`);
   }
   return links.join('\n');
 }
