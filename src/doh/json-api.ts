@@ -10,7 +10,7 @@ import {
 
 const SUPPORTED_TYPES = new Set(['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV']);
 
-export async function handleJsonApi(request: Request): Promise<Response> {
+export async function handleJsonApi(request: Request, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const name = url.searchParams.get('name');
   const type = (url.searchParams.get('type') || 'A').toUpperCase();
@@ -20,6 +20,18 @@ export async function handleJsonApi(request: Request): Promise<Response> {
   }
   if (!SUPPORTED_TYPES.has(type)) {
     return jsonError(400, `unsupported record type: ${type}`);
+  }
+
+  // Cache API 30s 缓存(与 rfc8484 wire 端点同口径):同 name+type 高频
+  // 轮询不再每次穿透上游。key 归一 name 小写(DNS 大小写不敏感)。
+  // node 测试环境无 caches → 降级直连,不炸
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const cacheKey = cache
+    ? new Request(`https://cfp-cache.invalid/resolve/${encodeURIComponent(name.toLowerCase())}/${type}`)
+    : null;
+  if (cache && cacheKey) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return hit;
   }
 
   const query = encode({
@@ -52,12 +64,17 @@ export async function handleJsonApi(request: Request): Promise<Response> {
   // 退化：若 Buffer 可用则 wrap，否则降级为直接传 Uint8Array（dns-packet v5+ 支持）
   const decoded = decode(Buffer.from(responsePacket.buffer, responsePacket.byteOffset, responsePacket.byteLength));
 
-  return new Response(JSON.stringify(toGoogleContract(decoded)), {
+  const resp = new Response(JSON.stringify(toGoogleContract(decoded)), {
     headers: {
       'Content-Type': 'application/dns-json',
       'Cache-Control': `max-age=${DOH_CACHE_TTL_SECONDS}`,
     },
   });
+  // 只缓存成功响应(上游错误路径已在前面 return);后台写不阻塞响应
+  if (cache && cacheKey && ctx) {
+    ctx.waitUntil(cache.put(cacheKey, resp.clone()).catch(() => undefined));
+  }
+  return resp;
 }
 
 // dns-packet 的 decode 输出（rcode/answers/type:"A"）映射为 Cloudflare/Google JSON
