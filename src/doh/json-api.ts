@@ -8,7 +8,11 @@ import {
   DOH_CACHE_TTL_SECONDS,
 } from './types';
 
-const SUPPORTED_TYPES = new Set(['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV']);
+// 白名单与渲染层(rdataToText)对齐:SOA/PTR/CAA 已能编码查询与渲染
+// presentation 文本,旧白名单漏放行导致 400 — 事实标准(1.1.1.1/8.8.8.8)
+// 对这些类型均正常应答。SVCB/HTTPS 暂不放行:dns-packet v5.6.1 的
+// toType 不认识这两个名字(返回 0),需自写 wire 编解码,另行实现
+const SUPPORTED_TYPES = new Set(['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV', 'SOA', 'PTR', 'CAA']);
 
 export async function handleJsonApi(request: Request, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
@@ -38,7 +42,7 @@ export async function handleJsonApi(request: Request, ctx?: ExecutionContext): P
     id: 0,
     type: 'query',
     flags: 0x0100, // RD bit set
-    questions: [{ type: type as 'A' | 'AAAA' | 'CNAME' | 'MX' | 'TXT' | 'NS' | 'SRV', name, class: 'IN' }],
+    questions: [{ type: type as 'A' | 'AAAA' | 'CNAME' | 'MX' | 'TXT' | 'NS' | 'SRV' | 'SOA' | 'PTR' | 'CAA', name, class: 'IN' }],
   });
 
   // 10s 罩上游生命周期(同 rfc8484):超时 504 / 网络失败 502,JSON 错误体
