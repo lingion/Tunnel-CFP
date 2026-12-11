@@ -29,11 +29,19 @@ export async function handleJsonApi(request: Request): Promise<Response> {
     questions: [{ type: type as 'A' | 'AAAA' | 'CNAME' | 'MX' | 'TXT' | 'NS' | 'SRV', name, class: 'IN' }],
   });
 
-  const upstream = await fetch(UPSTREAM_DOH_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': DOH_CONTENT_TYPE, Accept: DOH_CONTENT_TYPE },
-    body: query,
-  });
+  // 10s 罩上游生命周期(同 rfc8484):超时 504 / 网络失败 502,JSON 错误体
+  let upstream: Response;
+  try {
+    upstream = await fetch(UPSTREAM_DOH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': DOH_CONTENT_TYPE, Accept: DOH_CONTENT_TYPE },
+      body: query,
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (e) {
+    const timedOut = /abort|timeout/i.test((e as Error).name + (e as Error).message);
+    return jsonError(timedOut ? 504 : 502, timedOut ? 'upstream DoH timeout' : 'upstream DoH unreachable');
+  }
 
   if (!upstream.ok) {
     return jsonError(502, `upstream DoH returned ${upstream.status}`);

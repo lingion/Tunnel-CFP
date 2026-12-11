@@ -56,12 +56,24 @@ export async function handleRfc8484(request: Request, ctx: ExecutionContext): Pr
   const cached = await getCachedResponse(wireQuery);
   if (cached) return cached;
 
-  // Forward to upstream
-  const upstream = await fetch(UPSTREAM_DOH_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': DOH_CONTENT_TYPE, Accept: DOH_CONTENT_TYPE },
-    body: wireQuery,
-  });
+  // Forward to upstream。10s 罩上游生命周期:无 signal 时上游挂死
+  // handler 悬到平台强制超时,客户端只见连接断;超时/网络失败按
+  // DoH 语义回 504/502(no-store),不穿透成全局 500 JSON
+  let upstream: Response;
+  try {
+    upstream = await fetch(UPSTREAM_DOH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': DOH_CONTENT_TYPE, Accept: DOH_CONTENT_TYPE },
+      body: wireQuery,
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (e) {
+    const timedOut = /abort|timeout/i.test((e as Error).name + (e as Error).message);
+    return new Response(timedOut ? 'Upstream DoH timeout' : 'Upstream DoH unreachable', {
+      status: timedOut ? 504 : 502,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+    });
+  }
 
   // RFC 8484 §4.2: any 2xx = valid DNS response (even SERVFAIL/NXDOMAIN)。
   // 非 2xx 是上游 HTTP 层错误(body 常为 HTML 错误页),不是 DNS wire:
