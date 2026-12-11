@@ -1,10 +1,8 @@
 // src/doh/rfc8484.ts
 // RFC 8484 DoH wire format handler (application/dns-message)
 // GET ?dns=<base64url-no-pad> · POST body=binary wire · Response 2xx=valid DNS
-import { encode, decode } from 'dns-packet';
 import {
   DOH_CONTENT_TYPE,
-  DOH_DNS_ID,
   DOH_CACHE_TTL_SECONDS,
   UPSTREAM_DOH_URL,
 } from './types';
@@ -65,7 +63,17 @@ export async function handleRfc8484(request: Request, ctx: ExecutionContext): Pr
     body: wireQuery,
   });
 
-  // RFC 8484 §4.2: any 2xx = valid DNS response (even SERVFAIL/NXDOMAIN)
+  // RFC 8484 §4.2: any 2xx = valid DNS response (even SERVFAIL/NXDOMAIN)。
+  // 非 2xx 是上游 HTTP 层错误(body 常为 HTML 错误页),不是 DNS wire:
+  // 透传 dns-message Content-Type 会让客户端把 HTML 当 wire 解析;
+  // 写缓存会把瞬时上游故障固化 30s(同 query 全部命中脏缓存)。
+  if (!upstream.ok) {
+    return new Response(`Upstream DoH error: ${upstream.status}`, {
+      status: upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+    });
+  }
+
   const responseBytes = new Uint8Array(await upstream.arrayBuffer());
   // Return as-is (wire format is binary)
 
