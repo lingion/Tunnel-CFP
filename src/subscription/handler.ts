@@ -35,21 +35,26 @@ export async function handleSubscription(request: Request, env: Env, ctx: Execut
     return new Response('Unauthorized', { status: 401 });
   }
 
+  // 端点↔vendor 依赖隔离:只 fetch 当前路径真正需要的 vendor。
+  // 旧实现无条件并发两家 — 无关 vendor 故障把可用端点拖成 500,
+  // 每次请求白付一倍 vendor 生成成本;未知路径也在 404 前白 fetch。
+  const needsEt = path === '/sub/edgetunnel' || path === '/sub/all';
+  const needsYk = path === '/sub/yonggekkk' || path === '/sub/all';
+  if (!needsEt && !needsYk) return new Response('Not Found', { status: 404 });
+
   try {
     // 动态 import vendor（避免 SSR/Node 测试环境装载）
-    const edgetunnelMod = await import('../../vendor/edgetunnel/_worker.js');
-    const yonggekkkMod = await import('../../vendor/yonggekkk/_worker.js');
-    const edgetunnel = edgetunnelMod.default;
-    const yonggekkk = yonggekkkMod.default;
-
-    // 每个 vendor 各自构造 URL（并发改同一 URL 会互相覆盖）
     const etUrl = new URL(request.url);
     const ykUrl = new URL(request.url);
-
-    const [etText, ykText] = await Promise.all([
-      fetchVendorYaml(edgetunnel, etUrl, request, env, ctx, 'edgetunnel'),
-      fetchVendorYaml(yonggekkk, ykUrl, request, env, ctx, 'yonggekkk'),
-    ]);
+    const etPromise = needsEt
+      ? import('../../vendor/edgetunnel/_worker.js').then((m) =>
+          fetchVendorYaml(m.default, etUrl, request, env, ctx, 'edgetunnel'))
+      : null;
+    const ykPromise = needsYk
+      ? import('../../vendor/yonggekkk/_worker.js').then((m) =>
+          fetchVendorYaml(m.default, ykUrl, request, env, ctx, 'yonggekkk'))
+      : null;
+    const [etText, ykText] = await Promise.all([etPromise ?? '', ykPromise ?? '']);
 
     const yamlHeaders = { 'Content-Type': 'text/yaml; charset=utf-8' };
 
@@ -65,18 +70,14 @@ export async function handleSubscription(request: Request, env: Env, ctx: Execut
       return new Response(btoa(links), { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }
     if (path === '/sub/yonggekkk') return new Response(ykText, { headers: yamlHeaders });
-    if (path === '/sub/all') {
-      // /sub/all：先合并，再对最终 YAML 过滤假国家段（vendor 输出可能是 base64 vless 列表，
-      // 必须等 mergeSubscriptionPayloads 规范化成 Clash YAML 后才能按 name 过滤）
-      const geoNodes = await getGeoNamedNodes(env, ctx, url.host);
-      const optimizedYaml = optimizedNodesToYaml(geoNodes);
-      const lookupCountry = await makeLookupCountry([etText, ykText, optimizedYaml], env, ctx);
-      const merged = mergeSubscriptionPayloads([etText, ykText, optimizedYaml], lookupCountry);
-      const cleaned = stripFakeCountryNodes(merged);
-      return new Response(cleaned, { headers: yamlHeaders });
-    }
-
-    return new Response('Not Found', { status: 404 });
+    // /sub/all：先合并，再对最终 YAML 过滤假国家段（vendor 输出可能是 base64 vless 列表，
+    // 必须等 mergeSubscriptionPayloads 规范化成 Clash YAML 后才能按 name 过滤）
+    const geoNodes = await getGeoNamedNodes(env, ctx, url.host);
+    const optimizedYaml = optimizedNodesToYaml(geoNodes);
+    const lookupCountry = await makeLookupCountry([etText, ykText, optimizedYaml], env, ctx);
+    const merged = mergeSubscriptionPayloads([etText, ykText, optimizedYaml], lookupCountry);
+    const cleaned = stripFakeCountryNodes(merged);
+    return new Response(cleaned, { headers: yamlHeaders });
   } catch (e: any) {
     return new Response(`Subscription error: ${e.message}`, { status: 500 });
   }
