@@ -43,15 +43,40 @@ export function buildTargetUrl(pathAfterPrefix: string, incomingUrl: string): UR
   return target;
 }
 
+/** 上游响应头等待上限:死上游不再悬到平台强制超时(客户端只见连接断) */
+const UPSTREAM_HEADER_TIMEOUT_MS = 30_000;
+
+function gatewayError(status: number, code: string, message: string): Response {
+  return Response.json({ error: { code, message } }, { status });
+}
+
 export async function forward(req: Request, target: URL, redactValues: string[] = []): Promise<Response> {
   const headers = sanitizeRequestHeaders(req.headers, redactValues);
   const hasBody = !["GET", "HEAD"].includes(req.method);
-  const res = await fetch(target, {
-    method: req.method,
-    headers,
-    body: hasBody ? req.body : undefined,
-    redirect: "manual",
-  });
+  // 超时只罩"等响应头"阶段:AbortSignal.timeout 会在到点后连 body 流一起
+  // abort,长 SSE/LLM 流(首 token 后持续数分钟)会被误杀 — 手动 controller,
+  // fetch resolve(头已到)即 clearTimeout,body 阶段不设限
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new DOMException("upstream header timeout", "TimeoutError")), UPSTREAM_HEADER_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(target, {
+      method: req.method,
+      headers,
+      body: hasBody ? req.body : undefined,
+      redirect: "manual",
+      signal: ac.signal,
+    });
+  } catch (e) {
+    const timedOut = /abort|timeout/i.test((e as Error).name + (e as Error).message);
+    return gatewayError(
+      timedOut ? 504 : 502,
+      timedOut ? "UPSTREAM_TIMEOUT" : "UPSTREAM_UNREACHABLE",
+      timedOut ? "upstream did not respond in 30s" : `upstream unreachable: ${(e as Error).message}`.slice(0, 200),
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   // 流式直通：不 await res.text()/arrayBuffer()，body 原样移交
   const out = new Response(res.body, res);
   return out;

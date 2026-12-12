@@ -12,6 +12,27 @@
 // 也合法 — 每连接维护跨 chunk 缓冲状态机,FIN=1 才派发(fail-loud 只留给协议违规)。
 
 import { validateBridgeTarget } from './security-bridge';
+import { restoreTargetCookies } from './handler';
+
+/** 剥掉 query 串里的 cfp 用量闸凭证(key/__proxy_key),其余参数原样保留。
+ *  口径与 HTTP 代理一致(handler 的 merged.delete('key') / dropKeyFromQuery):
+ *  参数名先 decodeURIComponent 再小写比较,解码失败退回原始名 —
+ *  %6bey 之类的编码名与畸形 % 序列都绕不过剥离。 */
+function stripProxyKey(search: string): string {
+  if (!search) return '';
+  const kept = search
+    .replace(/^\?/, '')
+    .split('&')
+    .filter(Boolean)
+    .filter((kv) => {
+      const rawName = kv.split('=')[0] ?? '';
+      let name: string;
+      try { name = decodeURIComponent(rawName); } catch { name = rawName; }
+      name = name.toLowerCase();
+      return name !== 'key' && name !== '__proxy_key';
+    });
+  return kept.length ? `?${kept.join('&')}` : '';
+}
 
 export async function handleWsBridge(request: Request): Promise<Response> {
   const upgrade = request.headers.get('Upgrade');
@@ -27,7 +48,11 @@ export async function handleWsBridge(request: Request): Promise<Response> {
   }
   const scheme = m[1]!.toLowerCase();
   const host = m[2]!;
-  const path = m[3] || '/';
+  // query 挂在 URL 上(shim 改写 ws://host/path?token=x → /proxy-ws/…/path?token=x),
+  // pathname 不含 query — 握手 GET 行必须补回,否则带 query 鉴权的 WS 端点全断。
+  // 但 cfp 用量闸凭证(?key=/__proxy_key=)也挂在 cfp 请求 query 上,与 HTTP
+  // 代理同口径绝不转发给源站(否则 PROXY_KEY 进目标站 access log)
+  const path = (m[3] || '/') + stripProxyKey(url.search);
 
   try {
     validateBridgeTarget(host);
@@ -58,6 +83,13 @@ export async function handleWsBridge(request: Request): Promise<Response> {
       btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))),
   );
   const proto = request.headers.get('Sec-WebSocket-Protocol');
+  // cookie 鉴权的 WS 端点:HTTP 代理把目标站 cookie 存成 __pw<tag>_ 前缀,
+  // WS 握手若一个 Cookie 都不带,登录后建的 WS 全被源站拒。按 HTTP 代理
+  // 同口径还原当前目标站 cookie(其他站的丢弃,防跨站携带);值经 clean
+  // 防 CRLF 注入伪握手头
+  const cookieHeader = restoreTargetCookies(request.headers.get('Cookie') ?? '', host);
+  // UA 同理:裸握手(无 UA)是目标站 WAF 的自动化工具指纹,浏览器 UA 原样透传
+  const ua = clean(request.headers.get('User-Agent') ?? '');
   const handshake =
     `GET ${path} HTTP/1.1\r\n` +
     `Host: ${host}\r\n` +
@@ -67,11 +99,20 @@ export async function handleWsBridge(request: Request): Promise<Response> {
     `Sec-WebSocket-Version: 13\r\n` +
     (proto ? `Sec-WebSocket-Protocol: ${clean(proto)}\r\n` : '') +
     `Origin: ${scheme === 'wss' ? 'https' : 'http'}://${host}\r\n` +
+    (cookieHeader ? `Cookie: ${clean(cookieHeader)}\r\n` : '') +
+    (ua ? `User-Agent: ${ua}\r\n` : '') +
     `\r\n`;
 
-  const writer = socket.writable.getWriter();
-  await writer.write(new TextEncoder().encode(handshake));
-  writer.releaseLock();
+  // 握手失败(目标拒连/DNS 失败/TLS 错误)不得抛成全局 500:
+  // 浏览器已按 WS 语义等待,回 502 让 fetch 侧可见失败原因
+  try {
+    const writer = socket.writable.getWriter();
+    await writer.write(new TextEncoder().encode(handshake));
+    writer.releaseLock();
+  } catch (e) {
+    try { socket.close(); } catch { /* already closed */ }
+    return new Response(`Bridge origin unreachable: ${(e as Error).message}`.slice(0, 200), { status: 502 });
+  }
 
   // RFC 6455: accept = base64(sha1(key + 258EAFA5-E914-47DA-95CA-C5AB0DC85B11))
   const magic = key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';

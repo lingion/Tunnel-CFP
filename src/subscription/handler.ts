@@ -35,21 +35,26 @@ export async function handleSubscription(request: Request, env: Env, ctx: Execut
     return new Response('Unauthorized', { status: 401 });
   }
 
+  // 端点↔vendor 依赖隔离:只 fetch 当前路径真正需要的 vendor。
+  // 旧实现无条件并发两家 — 无关 vendor 故障把可用端点拖成 500,
+  // 每次请求白付一倍 vendor 生成成本;未知路径也在 404 前白 fetch。
+  const needsEt = path === '/sub/edgetunnel' || path === '/sub/all';
+  const needsYk = path === '/sub/yonggekkk' || path === '/sub/all';
+  if (!needsEt && !needsYk) return new Response('Not Found', { status: 404 });
+
   try {
     // 动态 import vendor（避免 SSR/Node 测试环境装载）
-    const edgetunnelMod = await import('../../vendor/edgetunnel/_worker.js');
-    const yonggekkkMod = await import('../../vendor/yonggekkk/_worker.js');
-    const edgetunnel = edgetunnelMod.default;
-    const yonggekkk = yonggekkkMod.default;
-
-    // 每个 vendor 各自构造 URL（并发改同一 URL 会互相覆盖）
     const etUrl = new URL(request.url);
     const ykUrl = new URL(request.url);
-
-    const [etText, ykText] = await Promise.all([
-      fetchVendorYaml(edgetunnel, etUrl, request, env, ctx, 'edgetunnel'),
-      fetchVendorYaml(yonggekkk, ykUrl, request, env, ctx, 'yonggekkk'),
-    ]);
+    const etPromise = needsEt
+      ? import('../../vendor/edgetunnel/_worker.js').then((m) =>
+          fetchVendorYaml(m.default, etUrl, request, env, ctx, 'edgetunnel'))
+      : null;
+    const ykPromise = needsYk
+      ? import('../../vendor/yonggekkk/_worker.js').then((m) =>
+          fetchVendorYaml(m.default, ykUrl, request, env, ctx, 'yonggekkk'))
+      : null;
+    const [etText, ykText] = await Promise.all([etPromise ?? '', ykPromise ?? '']);
 
     const yamlHeaders = { 'Content-Type': 'text/yaml; charset=utf-8' };
 
@@ -65,18 +70,14 @@ export async function handleSubscription(request: Request, env: Env, ctx: Execut
       return new Response(btoa(links), { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }
     if (path === '/sub/yonggekkk') return new Response(ykText, { headers: yamlHeaders });
-    if (path === '/sub/all') {
-      // /sub/all：先合并，再对最终 YAML 过滤假国家段（vendor 输出可能是 base64 vless 列表，
-      // 必须等 mergeSubscriptionPayloads 规范化成 Clash YAML 后才能按 name 过滤）
-      const geoNodes = await getGeoNamedNodes(env, ctx, url.host);
-      const optimizedYaml = optimizedNodesToYaml(geoNodes);
-      const lookupCountry = await makeLookupCountry([etText, ykText, optimizedYaml], env, ctx);
-      const merged = mergeSubscriptionPayloads([etText, ykText, optimizedYaml], lookupCountry);
-      const cleaned = stripFakeCountryNodes(merged);
-      return new Response(cleaned, { headers: yamlHeaders });
-    }
-
-    return new Response('Not Found', { status: 404 });
+    // /sub/all：先合并，再对最终 YAML 过滤假国家段（vendor 输出可能是 base64 vless 列表，
+    // 必须等 mergeSubscriptionPayloads 规范化成 Clash YAML 后才能按 name 过滤）
+    const geoNodes = await getGeoNamedNodes(env, ctx, url.host);
+    const optimizedYaml = optimizedNodesToYaml(geoNodes);
+    const lookupCountry = await makeLookupCountry([etText, ykText, optimizedYaml], env, ctx);
+    const merged = mergeSubscriptionPayloads([etText, ykText, optimizedYaml], lookupCountry);
+    const cleaned = stripFakeCountryNodes(merged);
+    return new Response(cleaned, { headers: yamlHeaders });
   } catch (e: any) {
     return new Response(`Subscription error: ${e.message}`, { status: 500 });
   }
@@ -130,7 +131,9 @@ export function stripFakeCountryNodes(yamlText: string): string {
 
 // 治理后的 Clash YAML → base64 vless 列表（/sub/edgetunnel 形态，V2RayNG 订阅直接吃）
 // 只导出 vless 节点（cfp 协议族仅 vless）
-function clashToVlessLinks(yamlText: string): string {
+// security/network 按节点真实语义还原:明文 ws 节点(tls 非 true)不得硬编码
+// security=tls,否则客户端对明文端口发起 TLS 握手必失败(vendor 明文优选节点全废)
+export function clashToVlessLinks(yamlText: string): string {
   const parsed = (yaml.load(yamlText) as { proxies?: ProxyDef[] } | null) || {};
   const links: string[] = [];
   for (const p of parsed.proxies ?? []) {
@@ -142,22 +145,36 @@ function clashToVlessLinks(yamlText: string): string {
     const wsOpts = (p['ws-opts'] && typeof p['ws-opts'] === 'object' ? p['ws-opts'] : {}) as {
       path?: unknown; headers?: { Host?: unknown };
     };
+    const realityOpts = (p['reality-opts'] && typeof p['reality-opts'] === 'object' ? p['reality-opts'] : null) as
+      { 'public-key'?: unknown; 'short-id'?: unknown } | null;
+    const isReality = !!realityOpts && typeof realityOpts['public-key'] === 'string' && !!realityOpts['public-key'];
+    const isTls = p.tls === true || isReality;
     const host: string = (typeof p.sni === 'string' && p.sni) ||
       (typeof p['server-name'] === 'string' && p['server-name']) ||
       (typeof wsOpts.headers?.Host === 'string' && wsOpts.headers.Host) || server;
-    const wsPath = typeof wsOpts.path === 'string' && wsOpts.path ? wsOpts.path : '/';
+    const network = typeof p.network === 'string' && p.network ? p.network : 'ws';
     const fp = typeof p['client-fingerprint'] === 'string' && p['client-fingerprint']
       ? p['client-fingerprint'] : 'chrome';
     const params = new URLSearchParams({
-      security: 'tls',
-      type: 'ws',
+      security: isReality ? 'reality' : isTls ? 'tls' : 'none',
+      type: network,
       host,
-      sni: host,
-      path: wsPath,
       encryption: 'none',
-      fp,
     });
-    links.push(`vless://${uuid}@${server}:${port}?${params.toString()}#${encodeURIComponent(p.name)}`);
+    if (isTls) {
+      params.set('sni', host);
+      params.set('fp', fp);
+    }
+    if (isReality) {
+      params.set('pbk', String(realityOpts!['public-key']));
+      params.set('sid', typeof realityOpts!['short-id'] === 'string' ? realityOpts!['short-id'] : '');
+    }
+    if (network === 'ws') {
+      const wsPath = typeof wsOpts.path === 'string' && wsOpts.path ? wsOpts.path : '/';
+      params.set('path', wsPath);
+    }
+    const serverPart = server.includes(':') ? `[${server}]` : server; // IPv6 字面量
+    links.push(`vless://${uuid}@${serverPart}:${port}?${params.toString()}#${encodeURIComponent(p.name)}`);
   }
   return links.join('\n');
 }

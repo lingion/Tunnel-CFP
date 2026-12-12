@@ -57,9 +57,13 @@ export function rescueNavigation(request: Request): Response | null {
     return null;
   }
 
-  // 透传 PROXY_KEY query(cookie 通道自动随域) — 启用 key 时否则救援 302 落到 401
+  // 透传 PROXY_KEY query(cookie 通道自动随域) — 启用 key 时否则救援 302 落到 401。
+  // rescueTarget 已含 url.search:key 可能已在其中,重复追加会拼出双 ? 双 key,
+  // searchParams 解析成 "KEY?key=KEY" ≠ 真 key,落地必 401(用量闸救援全断)
   const key = url.searchParams.get('key');
-  const location = `/proxy/${rescueTarget}${key ? `?key=${encodeURIComponent(key)}` : ''}`;
+  const needsKey = key && !/[?&]key=/.test(rescueTarget);
+  const sep = rescueTarget.includes('?') ? '&' : '?';
+  const location = `/proxy/${rescueTarget}${needsKey ? `${sep}key=${encodeURIComponent(key)}` : ''}`;
 
   return new Response(null, {
     status: 302,

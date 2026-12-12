@@ -191,12 +191,14 @@ function normalizePayload(payload: string): string {
   if (!trimmed) return '';
 
   // 形态1：base64 —— 解码后按行看是否节点列表（vless:// 等）
+  // base64url 字母表(- _)先归一到标准(+ /),再按输入长度补 padding:
+  // vendor/客户端常发无 padding 形态,atob 对 len%4==2/3 的裸串直接抛,
+  // 整包会被当 Clash YAML 吞掉 → 0 节点(历史 39B 空壳同源缺陷)
   if (!trimmed.includes('\n') && /^[A-Za-z0-9+/_=-]+$/.test(trimmed)) {
     try {
-      const bin = atob(trimmed.replace(/-/g, '+').replace(/_/g, '/'));
-      const binPadded = bin + '='.repeat((4 - (bin.length % 4)) % 4);
-      const decoded = atob(trimmed); // 双保险：直接解码
-      const text = decoded;
+      const std = trimmed.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+      const padded = std + '='.repeat((4 - (std.length % 4)) % 4);
+      const text = atob(padded);
       const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
       if (lines.length && lines.every((l) => /^(vless|vmess|trojan|ss|hysteria2?):\/\//.test(l))) {
         return shareLinksToClashYaml(lines);

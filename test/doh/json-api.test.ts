@@ -41,7 +41,8 @@ describe('DoH /resolve JSON API', () => {
   });
 
   it('rejects unsupported type (400)', async () => {
-    const req = new Request('https://worker.your-subdomain.workers.dev/resolve?name=example.com&type=SOA');
+    // SOA 已进白名单(渲染层支持,事实标准应答);用真正不支持的类型锁拒绝路径
+    const req = new Request('https://worker.your-subdomain.workers.dev/resolve?name=example.com&type=BOGUS');
     const res = await handleJsonApi(req);
     expect(res.status).toBe(400);
   });

@@ -8,9 +8,13 @@ import {
   DOH_CACHE_TTL_SECONDS,
 } from './types';
 
-const SUPPORTED_TYPES = new Set(['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV']);
+// 白名单与渲染层(rdataToText)对齐:SOA/PTR/CAA 已能编码查询与渲染
+// presentation 文本,旧白名单漏放行导致 400 — 事实标准(1.1.1.1/8.8.8.8)
+// 对这些类型均正常应答。SVCB/HTTPS 暂不放行:dns-packet v5.6.1 的
+// toType 不认识这两个名字(返回 0),需自写 wire 编解码,另行实现
+const SUPPORTED_TYPES = new Set(['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV', 'SOA', 'PTR', 'CAA']);
 
-export async function handleJsonApi(request: Request): Promise<Response> {
+export async function handleJsonApi(request: Request, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const name = url.searchParams.get('name');
   const type = (url.searchParams.get('type') || 'A').toUpperCase();
@@ -22,18 +26,38 @@ export async function handleJsonApi(request: Request): Promise<Response> {
     return jsonError(400, `unsupported record type: ${type}`);
   }
 
+  // Cache API 30s 缓存(与 rfc8484 wire 端点同口径):同 name+type 高频
+  // 轮询不再每次穿透上游。key 归一 name 小写(DNS 大小写不敏感)。
+  // node 测试环境无 caches → 降级直连,不炸
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const cacheKey = cache
+    ? new Request(`https://cfp-cache.invalid/resolve/${encodeURIComponent(name.toLowerCase())}/${type}`)
+    : null;
+  if (cache && cacheKey) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return hit;
+  }
+
   const query = encode({
     id: 0,
     type: 'query',
     flags: 0x0100, // RD bit set
-    questions: [{ type: type as 'A' | 'AAAA' | 'CNAME' | 'MX' | 'TXT' | 'NS' | 'SRV', name, class: 'IN' }],
+    questions: [{ type: type as 'A' | 'AAAA' | 'CNAME' | 'MX' | 'TXT' | 'NS' | 'SRV' | 'SOA' | 'PTR' | 'CAA', name, class: 'IN' }],
   });
 
-  const upstream = await fetch(UPSTREAM_DOH_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': DOH_CONTENT_TYPE, Accept: DOH_CONTENT_TYPE },
-    body: query,
-  });
+  // 10s 罩上游生命周期(同 rfc8484):超时 504 / 网络失败 502,JSON 错误体
+  let upstream: Response;
+  try {
+    upstream = await fetch(UPSTREAM_DOH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': DOH_CONTENT_TYPE, Accept: DOH_CONTENT_TYPE },
+      body: query,
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (e) {
+    const timedOut = /abort|timeout/i.test((e as Error).name + (e as Error).message);
+    return jsonError(timedOut ? 504 : 502, timedOut ? 'upstream DoH timeout' : 'upstream DoH unreachable');
+  }
 
   if (!upstream.ok) {
     return jsonError(502, `upstream DoH returned ${upstream.status}`);
@@ -44,18 +68,26 @@ export async function handleJsonApi(request: Request): Promise<Response> {
   // 退化：若 Buffer 可用则 wrap，否则降级为直接传 Uint8Array（dns-packet v5+ 支持）
   const decoded = decode(Buffer.from(responsePacket.buffer, responsePacket.byteOffset, responsePacket.byteLength));
 
-  return new Response(JSON.stringify(toGoogleContract(decoded)), {
+  const resp = new Response(JSON.stringify(toGoogleContract(decoded)), {
     headers: {
       'Content-Type': 'application/dns-json',
       'Cache-Control': `max-age=${DOH_CACHE_TTL_SECONDS}`,
     },
   });
+  // 只缓存成功响应(上游错误路径已在前面 return);后台写不阻塞响应
+  if (cache && cacheKey && ctx) {
+    ctx.waitUntil(cache.put(cacheKey, resp.clone()).catch(() => undefined));
+  }
+  return resp;
 }
 
 // dns-packet 的 decode 输出（rcode/answers/type:"A"）映射为 Cloudflare/Google JSON
 // 事实标准字段：Status(数值RCODE)/Answer(大写A,数值type)/TTL/name 尾点
-// type 数值表（RFC 1035/3596/2782）：A=1 CNAME=5 NS=2 TXT=16 MX=15 AAAA=28 SRV=33
-const RR_TYPE_NUM: Record<string, number> = { A: 1, NS: 2, CNAME: 5, TXT: 16, MX: 15, AAAA: 28, SRV: 33 };
+// type 数值表（RFC 1035/3596/2782/6844/9460）
+const RR_TYPE_NUM: Record<string, number> = {
+  A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, TXT: 16, MX: 15, AAAA: 28, SRV: 33,
+  SVCB: 64, HTTPS: 65, CAA: 257,
+};
 const RCODE_NUM: Record<string, number> = {
   NOERROR: 0, FORMERR: 1, SERVFAIL: 2, NXDOMAIN: 3, NOTIMP: 4, REFUSED: 5,
 };
@@ -79,17 +111,51 @@ function toGoogleContract(decoded: any): Record<string, unknown> {
     name: dotName(a.name),
     type: RR_TYPE_NUM[a.type] ?? a.type,
     TTL: a.ttl ?? 0,
-    data: String(a.data),
+    data: rdataToText(a.type, a.data),
   }));
   if (answer.length) out.Answer = answer;
   const authority = (decoded.authorities || []).map((a: any) => ({
     name: dotName(a.name),
     type: RR_TYPE_NUM[a.type] ?? a.type,
     TTL: a.ttl ?? 0,
-    data: typeof a.data === 'object' ? JSON.stringify(a.data) : String(a.data ?? ''),
+    data: rdataToText(a.type, a.data),
   }));
   if (authority.length) out.Authority = authority;
   return out;
+}
+
+// rdata → Google/Cloudflare presentation 文本。dns-packet decode 对
+// MX/SRV/SOA 给对象、TXT 给 Buffer[] —— 旧实现 String()/JSON.stringify()
+// 输出 "[object Object]"/裸串/JSON blob,消费方按事实标准解析全部判废。
+function rdataToText(type: string, data: any): string {
+  if (data == null) return '';
+  switch (type) {
+    case 'MX':
+      return `${data.preference} ${dotName(String(data.exchange))}`;
+    case 'SRV':
+      return `${data.priority} ${data.weight} ${data.port} ${dotName(String(data.target))}`;
+    case 'SOA':
+      return `${dotName(String(data.mname))} ${dotName(String(data.rname))} ${data.serial} ${data.refresh} ${data.retry} ${data.expire} ${data.minimum}`;
+    case 'TXT': {
+      const parts: any[] = Array.isArray(data) ? data : [data];
+      return parts.map((p) => `"${bufToStr(p).replace(/(["\\])/g, '\\$1')}"`).join(' ');
+    }
+    case 'CNAME':
+    case 'NS':
+    case 'PTR':
+      return dotName(String(data));
+    case 'CAA':
+      return `${data.flags ?? 0} ${data.tag ?? ''} "${data.value ?? ''}"`;
+    default:
+      // A/AAAA 等已是字符串;未知对象型兜底 JSON(至少可诊断,不输出 [object Object])
+      return typeof data === 'object' ? JSON.stringify(data) : String(data);
+  }
+}
+
+function bufToStr(p: any): string {
+  if (typeof p === 'string') return p;
+  if (p instanceof Uint8Array) return new TextDecoder().decode(p);
+  return String(p ?? '');
 }
 
 function dotName(name: string): string {
